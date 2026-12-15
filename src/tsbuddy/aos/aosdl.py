@@ -5,6 +5,7 @@ import re
 import json
 import os
 import sys
+import socket
 import subprocess
 
 image_map = {
@@ -112,7 +113,7 @@ family_model_image_map = {
 def safe_password_prompt(prompt="Password: ", fallback="switch"):
     try:
         if sys.stdin.isatty():
-            return getpass.getpass(prompt) or fallback
+            return getpass(prompt) or fallback
         else:
             # Try manual stty fallback
             try:
@@ -338,6 +339,77 @@ def collect_hosts():
     return hosts
 
 
+# A password prompt on the last line of output, e.g. "Password:"
+PASSWORD_PROMPT = re.compile(r"password[^\r\n]*:\s*$", re.IGNORECASE)
+# Output ending in a CLI/shell prompt (e.g. "->", "#->", "# ", "$ ") or a password prompt
+PROMPT_END = re.compile(r"(?:[#$>]|password[^\r\n]*:)\s*$", re.IGNORECASE)
+SU_FAILURE_TEXT = ("authentication fail", "incorrect", "sorry", "denied")
+
+
+def drain_shell(shell, idle=1.5, timeout=10):
+    """Read and return shell output until no data arrives for `idle` seconds."""
+    shell.settimeout(idle)
+    output = ""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            chunk = shell.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        output += chunk.decode("utf-8", errors="replace")
+    return output
+
+
+def read_until_prompt(shell, timeout=15):
+    """Read and return shell output until it ends at a prompt, or until timeout."""
+    shell.settimeout(1)
+    output = ""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            chunk = shell.recv(4096)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        output += chunk.decode("utf-8", errors="replace")
+        if PROMPT_END.search(output):
+            break
+    return output
+
+
+def enter_su_mode(shell, host):
+    """Run 'su' to reach the switch shell, answering the password prompt added in AOS 8.10R04.
+
+    Answers with host["su_password"] if set, otherwise the login password; if that is
+    refused, asks the user once. Returns True once in su mode, False otherwise.
+    """
+    ip = host["ip"]
+    drain_shell(shell)  # discard the login banner and CLI prompt
+    password = host.get("su_password") or host["password"]
+    for attempt in range(2):
+        shell.send("su\n")
+        if not PASSWORD_PROMPT.search(drain_shell(shell)):
+            return True  # releases before 8.10R04 ask for no password
+        shell.send(password + "\n")
+        output = read_until_prompt(shell)
+        still_prompting = PASSWORD_PROMPT.search(output)
+        if not still_prompting and not any(t in output.lower() for t in SU_FAILURE_TEXT):
+            return True
+        if still_prompting:
+            shell.send("\x03")  # cancel the repeated prompt so 'su' can be re-run
+            drain_shell(shell)
+        if attempt == 0:
+            print(f"[{ip}] su password was refused.")
+            password = safe_password_prompt(f"Enter su password for {ip}: ", fallback="")
+            if not password:
+                break
+    print(f"[{ip}] Could not enter su mode: password refused.")
+    return False
+
+
 def get_platform_family(shell):
     """Extracts the platform family from the shell prompt."""
     shell.send("echo $PS1\n")
@@ -373,9 +445,9 @@ def download_images_for_host(host, aos_major, aos_build, aos_release, image_map,
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         client.connect(ip, username=host["username"], password=host["password"], timeout=10)
         shell = client.invoke_shell()
-        shell.send("su\n")
-        time.sleep(1)
-        shell.recv(1024)  # No password needed
+        if not enter_su_mode(shell, host):
+            client.close()
+            return
         family = get_platform_family(shell)
         if not family or family not in image_map:
             print(f"[{ip}] Unknown or missing platform family: '{family}'")
@@ -437,9 +509,9 @@ def get_family_from_ip(host: str) -> str | None:
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         client.connect(ip, username=host["username"], password=host["password"], timeout=10)
         shell = client.invoke_shell()
-        shell.send("su\n")
-        time.sleep(1)
-        shell.recv(1024)  # No password needed
+        if not enter_su_mode(shell, host):
+            client.close()
+            return
         family = get_platform_family(shell)
         if not family or family not in image_map:
             print(f"[{ip}] Unknown or missing platform family: '{family}'")
